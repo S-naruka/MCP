@@ -1,3 +1,4 @@
+#WIP (Multiple known issues)
 # Codebase Intelligence MCP Server
 
 An stdio MCP server that indexes a Python codebase into a local SQLite graph. It offers hybrid code search, fast file context, lazy explanations, dependency traces, and version-aware symbol history.
