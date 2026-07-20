@@ -14,7 +14,10 @@ from dotenv import load_dotenv
 
 from src.graph.centrality import recompute_centrality
 from src.graph.schema import create_vec_symbols, drop_vec_symbols, get_connection, get_db_path, init_schema, set_meta, utc_now
-from src.graph.store import get_file_by_path, mark_bm25_dirty, resolve_call_edges, upsert_file, upsert_symbol
+from src.graph.store import (
+    get_file_by_path, mark_bm25_dirty, resolve_call_edges, retire_call_edges,
+    upsert_file, upsert_symbol,
+)
 from src.llm.changelog import generate_changelog_note
 from src.llm.file_summary import render_file_summary
 from src.parser.ast_parser import parse_file
@@ -50,11 +53,12 @@ def _upsert_symbols(conn: sqlite3.Connection, file_id: int, parsed_symbols: list
     class_ids: dict[str, int] = {}
     symbol_ids = []
     for parsed_symbol in parsed_symbols:
-        symbol_id = upsert_symbol(conn, file_id, parsed_symbol, class_ids.get(parsed_symbol.parent_name))
+        symbol_id = upsert_symbol(
+            conn, file_id, parsed_symbol, class_ids.get(parsed_symbol.parent_name), commit=False
+        )
         symbol_ids.append(symbol_id)
         if parsed_symbol.type == "class":
             class_ids[parsed_symbol.name] = symbol_id
-    resolve_call_edges(conn, file_id, parsed_symbols)
     if not symbol_ids:
         return []
     placeholders = ", ".join("?" for _ in symbol_ids)
@@ -65,7 +69,7 @@ def _upsert_symbols(conn: sqlite3.Connection, file_id: int, parsed_symbols: list
 
 def _embed_symbol(conn: sqlite3.Connection, symbol: dict[str, Any], model: str, host: str) -> None:
     text = " ".join(value for value in (symbol.get("signature"), symbol.get("raw_docstring")) if value)
-    upsert_embedding(conn, int(symbol["id"]), embed_text(text, model, host))
+    upsert_embedding(conn, int(symbol["id"]), embed_text(text, model, host), commit=False)
 
 
 def index_repository(repo_path: str, db_path: Path | None = None) -> dict[str, Any]:
@@ -81,32 +85,64 @@ def index_repository(repo_path: str, db_path: Path | None = None) -> dict[str, A
     check_embedding_model(conn, embedding_model, host)
     started = time.monotonic()
     commit = get_current_commit(str(root)) if is_git_repo(str(root)) else f"working-tree-{int(time.time())}"
-    version_id = record_version(conn, commit, utc_now())
     changes = {"added": [], "removed": [], "renamed": [], "modified": []}
     indexed_files = indexed_symbols = 0
-    for path in _python_files(root):
-        parsed = parse_file(str(path))
-        existing_file = get_file_by_path(conn, parsed.file_path)
-        if existing_file and existing_file["content_hash"] == parsed.content_hash:
-            continue
-        old_symbols = [] if existing_file is None else [dict(row) for row in conn.execute(
-            "SELECT * FROM symbols WHERE file_id = ? AND status = 'active'", (existing_file["id"],)
-        ).fetchall()]
-        file_id = upsert_file(conn, parsed.file_path, parsed.content_hash)
-        new_symbols = _upsert_symbols(conn, file_id, parsed.symbols)
-        conn.execute("UPDATE files SET file_summary = ? WHERE id = ?", (render_file_summary(parsed), file_id))
-        for symbol in new_symbols:
-            _embed_symbol(conn, symbol, embedding_model, host)
-        file_changes = process_version_changes(conn, old_symbols, new_symbols, version_id, {})
-        for kind, symbols in file_changes.items():
-            changes[kind].extend(symbols)
-        indexed_files += 1
-        indexed_symbols += len(new_symbols)
-    recompute_centrality(conn)
-    mark_bm25_dirty(conn)
-    note = generate_changelog_note(conn, **changes, model=os.environ.get("SUMMARY_MODEL", "qwen2.5-coder:7b"), host=host)
-    conn.execute("UPDATE versions SET changelog_note = ? WHERE id = ?", (note, version_id))
-    conn.commit()
+    try:
+        with conn:
+            version_id = record_version(conn, commit, utc_now(), commit=False)
+            old_symbols: list[dict[str, Any]] = []
+            new_symbols: list[dict[str, Any]] = []
+            changed_files: list[tuple[int, Any, set[int], list[dict[str, Any]]]] = []
+            current_paths = {str(path) for path in _python_files(root)}
+
+            for row in conn.execute("SELECT id, file_path FROM files").fetchall():
+                file_path = Path(row["file_path"])
+                try:
+                    belongs_to_repo = file_path.resolve().is_relative_to(root)
+                except (OSError, ValueError):
+                    belongs_to_repo = False
+                if belongs_to_repo and str(file_path) not in current_paths:
+                    old_symbols.extend(dict(symbol) for symbol in conn.execute(
+                        "SELECT * FROM symbols WHERE file_id = ? AND status = 'active'", (row["id"],)
+                    ).fetchall())
+
+            for path_text in sorted(current_paths):
+                parsed = parse_file(path_text)
+                existing_file = get_file_by_path(conn, parsed.file_path)
+                if existing_file and existing_file["content_hash"] == parsed.content_hash:
+                    continue
+                prior = [] if existing_file is None else [dict(row) for row in conn.execute(
+                    "SELECT * FROM symbols WHERE file_id = ? AND status = 'active'", (existing_file["id"],)
+                ).fetchall()]
+                old_symbols.extend(prior)
+                file_id = upsert_file(conn, parsed.file_path, parsed.content_hash, commit=False)
+                fresh = _upsert_symbols(conn, file_id, parsed.symbols)
+                new_symbols.extend(fresh)
+                conn.execute("UPDATE files SET file_summary = ? WHERE id = ?", (render_file_summary(parsed), file_id))
+                changed_files.append((file_id, parsed, {int(row["id"]) for row in prior}, fresh))
+                indexed_files += 1
+                indexed_symbols += len(fresh)
+
+            changes = process_version_changes(
+                conn, old_symbols, new_symbols, version_id, {}, commit=False
+            )
+            for file_id, parsed, old_ids, fresh in changed_files:
+                stable_ids = old_ids & {int(symbol["id"]) for symbol in fresh}
+                retire_call_edges(conn, stable_ids, commit=False)
+                resolve_call_edges(conn, file_id, parsed.symbols, commit=False)
+                for symbol in fresh:
+                    _embed_symbol(conn, symbol, embedding_model, host)
+
+            recompute_centrality(conn, commit=False)
+            mark_bm25_dirty(conn, commit=False)
+            note = generate_changelog_note(
+                conn, **changes,
+                model=os.environ.get("SUMMARY_MODEL", "qwen2.5-coder:7b"), host=host,
+            )
+            conn.execute("UPDATE versions SET changelog_note = ? WHERE id = ?", (note, version_id))
+    except Exception:
+        conn.close()
+        raise
     result = {"files_indexed": indexed_files, "symbols_found": indexed_symbols,
               "elapsed_seconds": round(time.monotonic() - started, 2), "commit": commit}
     conn.close()

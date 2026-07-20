@@ -5,7 +5,7 @@ from __future__ import annotations
 import sqlite3
 
 
-def recompute_centrality(conn: sqlite3.Connection) -> None:
+def recompute_centrality(conn: sqlite3.Connection, *, commit: bool = True) -> None:
     """Recompute normalized incoming-call centrality for all active symbols."""
     conn.execute("UPDATE symbols SET centrality_score = 0 WHERE status = 'active'")
     rows = conn.execute(
@@ -16,10 +16,12 @@ def recompute_centrality(conn: sqlite3.Connection) -> None:
     ).fetchall()
     active_degrees = {row["target_id"]: row["in_degree"] for row in rows}
     if not active_degrees:
-        conn.commit()
+        if commit:
+            conn.commit()
         return
     minimum, maximum = min(active_degrees.values()), max(active_degrees.values())
     for symbol_id, in_degree in active_degrees.items():
         score = 1.0 if minimum == maximum else (in_degree - minimum) / (maximum - minimum)
         conn.execute("UPDATE symbols SET centrality_score = ? WHERE id = ?", (score, symbol_id))
-    conn.commit()
+    if commit:
+        conn.commit()

@@ -11,6 +11,7 @@ Responsibilities:
 - Provide meta key/value helpers.
 """
 
+import hashlib
 import os
 import re
 import sqlite3
@@ -24,10 +25,12 @@ from datetime import datetime, timezone
 # ---------------------------------------------------------------------------
 
 def _slugify(repo_path: str) -> str:
-    """Convert a repo path to a safe filename slug."""
-    name = Path(repo_path).resolve().name or "repo"
+    """Convert a repo path to a readable, path-unique filename slug."""
+    resolved = Path(repo_path).resolve()
+    name = resolved.name or "repo"
     slug = re.sub(r"[^a-zA-Z0-9_-]", "_", name).strip("_")
-    return slug or "repo"
+    digest = hashlib.sha256(os.path.normcase(str(resolved)).encode("utf-8")).hexdigest()[:12]
+    return f"{slug or 'repo'}-{digest}"
 
 
 def get_db_path(repo_path: str) -> Path:
@@ -224,14 +227,15 @@ def get_meta(conn: sqlite3.Connection, key: str) -> str | None:
     return row["value"] if row else None
 
 
-def set_meta(conn: sqlite3.Connection, key: str, value: str) -> None:
+def set_meta(conn: sqlite3.Connection, key: str, value: str, *, commit: bool = True) -> None:
     """Insert or update a key in the meta table."""
     conn.execute(
         "INSERT INTO meta (key, value) VALUES (?, ?) "
         "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         (key, value),
     )
-    conn.commit()
+    if commit:
+        conn.commit()
 
 
 # ---------------------------------------------------------------------------

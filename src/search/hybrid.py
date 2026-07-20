@@ -32,7 +32,7 @@ def hybrid_search(
     placeholders = ", ".join("?" for _ in ids)
     rows = conn.execute(
         f"SELECT symbols.*, files.file_path FROM symbols JOIN files ON files.id = symbols.file_id "
-        f"WHERE symbols.id IN ({placeholders})", ids
+        f"WHERE symbols.status = 'active' AND symbols.id IN ({placeholders})", ids
     ).fetchall()
     results = []
     for row in rows:

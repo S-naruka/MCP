@@ -20,7 +20,9 @@ def _row_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
     return dict(row) if row is not None else None
 
 
-def upsert_file(conn: sqlite3.Connection, file_path: str, content_hash: str) -> int:
+def upsert_file(
+    conn: sqlite3.Connection, file_path: str, content_hash: str, *, commit: bool = True
+) -> int:
     """Create or update a file while preserving its stable database id."""
     row = conn.execute("SELECT id FROM files WHERE file_path = ?", (file_path,)).fetchone()
     if row:
@@ -35,12 +37,14 @@ def upsert_file(conn: sqlite3.Connection, file_path: str, content_hash: str) -> 
             (file_path, content_hash, utc_now()),
         )
         file_id = cursor.lastrowid
-    conn.commit()
+    if commit:
+        conn.commit()
     return int(file_id)
 
 
 def upsert_symbol(
-    conn: sqlite3.Connection, file_id: int, parsed_symbol: Any, parent_id: int | None = None
+    conn: sqlite3.Connection, file_id: int, parsed_symbol: Any, parent_id: int | None = None,
+    *, commit: bool = True,
 ) -> int:
     """Create or update a parsed symbol while preserving its id and summary state."""
     name, symbol_type = _value(parsed_symbol, "name"), _value(parsed_symbol, "type")
@@ -79,11 +83,14 @@ def upsert_symbol(
             (file_id, name, symbol_type, *fields),
         )
         symbol_id = cursor.lastrowid
-    conn.commit()
+    if commit:
+        conn.commit()
     return int(symbol_id)
 
 
-def insert_edge(conn: sqlite3.Connection, source_id: int, target_id: int, edge_type: str) -> None:
+def insert_edge(
+    conn: sqlite3.Connection, source_id: int, target_id: int, edge_type: str, *, commit: bool = True
+) -> None:
     """Insert a non-historical graph edge once; schema lacks a uniqueness constraint."""
     exists = conn.execute(
         "SELECT 1 FROM edges WHERE source_id = ? AND target_id = ? "
@@ -95,11 +102,12 @@ def insert_edge(conn: sqlite3.Connection, source_id: int, target_id: int, edge_t
             "INSERT INTO edges (source_id, target_id, edge_type) VALUES (?, ?, ?)",
             (source_id, target_id, edge_type),
         )
-        conn.commit()
+        if commit:
+            conn.commit()
 
 
 def resolve_call_edges(
-    conn: sqlite3.Connection, file_id: int, parsed_symbols: Iterable[Any]
+    conn: sqlite3.Connection, file_id: int, parsed_symbols: Iterable[Any], *, commit: bool = True
 ) -> None:
     """Resolve unambiguous same-file raw call names into ``calls`` edges.
 
@@ -127,7 +135,23 @@ def resolve_call_edges(
         for called_name in set(_value(parsed, "called_names", [])):
             candidates = targets_by_name.get(called_name, [])
             if len(candidates) == 1:
-                insert_edge(conn, source_id, candidates[0]["id"], "calls")
+                insert_edge(conn, source_id, candidates[0]["id"], "calls", commit=False)
+    if commit:
+        conn.commit()
+
+
+def retire_call_edges(conn: sqlite3.Connection, symbol_ids: Iterable[int], *, commit: bool = True) -> None:
+    """Retire live outgoing call edges before recomputing changed symbols."""
+    ids = tuple(set(symbol_ids))
+    if ids:
+        placeholders = ", ".join("?" for _ in ids)
+        conn.execute(
+            f"UPDATE edges SET is_historical = 1 WHERE edge_type = 'calls' "
+            f"AND is_historical = 0 AND source_id IN ({placeholders})",
+            ids,
+        )
+    if commit:
+        conn.commit()
 
 
 def get_symbol_by_name(conn: sqlite3.Connection, name: str) -> dict[str, Any] | None:
@@ -141,9 +165,10 @@ def get_symbol_by_name(conn: sqlite3.Connection, name: str) -> dict[str, Any] | 
 
 
 def get_symbols_for_file(conn: sqlite3.Connection, file_id: int) -> list[dict[str, Any]]:
-    """Return all symbols in source order for a file."""
+    """Return active symbols in source order for a file."""
     rows = conn.execute(
-        "SELECT * FROM symbols WHERE file_id = ? ORDER BY start_line, id", (file_id,)
+        "SELECT * FROM symbols WHERE file_id = ? AND status = 'active' ORDER BY start_line, id",
+        (file_id,),
     ).fetchall()
     return [dict(row) for row in rows]
 
@@ -153,6 +178,6 @@ def get_file_by_path(conn: sqlite3.Connection, file_path: str) -> dict[str, Any]
     return _row_dict(conn.execute("SELECT * FROM files WHERE file_path = ?", (file_path,)).fetchone())
 
 
-def mark_bm25_dirty(conn: sqlite3.Connection) -> None:
+def mark_bm25_dirty(conn: sqlite3.Connection, *, commit: bool = True) -> None:
     """Signal that the lazy in-memory BM25 index must be rebuilt."""
-    set_meta(conn, "bm25_dirty", "1")
+    set_meta(conn, "bm25_dirty", "1", commit=commit)
